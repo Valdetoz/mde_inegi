@@ -112,6 +112,55 @@ def descargar_zip(enlace, destino):
     return True, ""
 
 
+def intentar_opcion(opcion, archivo_zip, carpeta_extraccion, archivo_resultado):
+    """Descarga, descomprime y convierte una opción.
+    Devuelve (True, verificación correcta) o (False, motivo del fallo)."""
+    ok, motivo = descargar_zip(opcion["enlace"], archivo_zip)
+    if not ok:
+        return False, motivo
+
+    # Vaciar lo que haya dejado un intento anterior con otro formato
+    shutil.rmtree(carpeta_extraccion, ignore_errors=True)
+    try:
+        with zipfile.ZipFile(archivo_zip) as z:
+            z.extractall(carpeta_extraccion)
+    except zipfile.BadZipFile:
+        return False, "el .zip está dañado"
+
+    ruta_raster = buscar_raster(carpeta_extraccion, opcion["formato"])
+    if ruta_raster is None:
+        return False, "no encontré el ráster dentro del .zip"
+
+    origen = None
+    resultado = None
+    try:
+        try:
+            origen = gdal.Open(ruta_raster)
+        except RuntimeError:
+            origen = None
+        if origen is None:
+            return False, "GDAL no pudo abrir el ráster"
+
+        try:
+            resultado = gdal.Translate(
+                archivo_resultado, origen, format="GTiff",
+                creationOptions=opciones_creacion(origen.GetRasterBand(1).DataType))
+        except RuntimeError:
+            resultado = None
+        if resultado is None:
+            return False, "GDAL no pudo convertir el ráster"
+
+        igual_tamano = (origen.RasterXSize == resultado.RasterXSize and
+                        origen.RasterYSize == resultado.RasterYSize)
+        igual_posicion = origen.GetGeoTransform() == resultado.GetGeoTransform()
+        igual_crs = (origen.GetProjection() == "") == (resultado.GetProjection() == "")
+        return True, (igual_tamano and igual_posicion and igual_crs)
+    finally:
+        # Cerrar los archivos para que se puedan mover o borrar
+        origen = None
+        resultado = None
+
+
 def procesar_carta(tabla, clave, tipo, carpeta_salida):
     clave = clave.strip().upper()
     if clave not in tabla:
@@ -133,44 +182,20 @@ def procesar_carta(tabla, clave, tipo, carpeta_salida):
     archivo_resultado = os.path.join(carpeta_temp, "resultado.tif")
     os.makedirs(carpeta_temp, exist_ok=True)
 
-    origen = None
-    resultado = None
     try:
         elegida = None
+        verificacion_ok = True
         fallos = []
         for opcion in opciones:
-            ok, motivo = descargar_zip(opcion["enlace"], archivo_zip)
+            ok, dato = intentar_opcion(opcion, archivo_zip, carpeta_extraccion, archivo_resultado)
             if ok:
                 elegida = opcion
+                verificacion_ok = dato
                 break
-            fallos.append(opcion["formato"] + " " + opcion["resolucion"] + " m (" + motivo + ")")
+            fallos.append(opcion["formato"] + " " + opcion["resolucion"] + " m (" + dato + ")")
 
         if elegida is None:
-            return "ninguna opción se pudo descargar: " + "; ".join(fallos), None
-
-        with zipfile.ZipFile(archivo_zip) as z:
-            z.extractall(carpeta_extraccion)
-
-        ruta_raster = buscar_raster(carpeta_extraccion, elegida["formato"])
-        if ruta_raster is None:
-            return "no encontré el ráster dentro del .zip", None
-
-        origen = gdal.Open(ruta_raster)
-        if origen is None:
-            return "GDAL no pudo abrir el ráster", None
-
-        resultado = gdal.Translate(
-            archivo_resultado, origen, format="GTiff",
-            creationOptions=opciones_creacion(origen.GetRasterBand(1).DataType))
-        if resultado is None:
-            return "GDAL no pudo convertir el ráster", None
-
-        igual_tamano = (origen.RasterXSize == resultado.RasterXSize and
-                        origen.RasterYSize == resultado.RasterYSize)
-        igual_posicion = origen.GetGeoTransform() == resultado.GetGeoTransform()
-        igual_crs = (origen.GetProjection() == "") == (resultado.GetProjection() == "")
-        origen = None
-        resultado = None
+            return "ninguna opción funcionó: " + "; ".join(fallos), None
 
         nombre = nombre_base(clave, tipo, elegida["resolucion"])
         archivo_tif = os.path.join(carpeta_salida, nombre + ".tif")
@@ -180,10 +205,8 @@ def procesar_carta(tabla, clave, tipo, carpeta_salida):
                   ", edición " + elegida["edicion"])
         if len(fallos) > 0:
             estado = estado + " (antes falló: " + "; ".join(fallos) + ")"
-        if not (igual_tamano and igual_posicion and igual_crs):
+        if not verificacion_ok:
             estado = estado + " (REVISAR: la verificación detectó diferencias)"
         return estado, archivo_tif
     finally:
-        origen = None
-        resultado = None
         shutil.rmtree(carpeta_temp, ignore_errors=True)
